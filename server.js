@@ -14,15 +14,22 @@ const io = new Server(server, {
   }
 });
 
-// Har code ka alag private world yahan store hoga
+// Har room code ka alag private world yahan store hoga
 const rooms = new Map();
+const EMPTY_ROOM_GRACE_MS = 90000; // 90 sec tak room zinda rahega (WhatsApp pe code share karne ke liye)
 
 function generateRoomCode() {
   let code;
   do {
-    code = String(Math.floor(10000 + Math.random() * 90000)); // 5-digit unique code (e.g. 56842)
+    code = String(Math.floor(10000 + Math.random() * 90000));
   } while (rooms.has(code));
   return code;
+}
+
+function normalizeCode(raw) {
+  const cleaned = String(raw || '').trim().toUpperCase();
+  const fiveDigits = cleaned.match(/\d{5}/);
+  return fiveDigits ? fiveDigits[0] : cleaned.replace(/[^A-Z0-9]/g, '');
 }
 
 function getPlayersObject(room) {
@@ -33,7 +40,27 @@ function getPlayersObject(room) {
   return obj;
 }
 
-function leaveCurrentRoom(socket) {
+function scheduleRoomCleanup(code, room, immediate = false) {
+  if (room.cleanupTimer) {
+    clearTimeout(room.cleanupTimer);
+    room.cleanupTimer = null;
+  }
+  if (room.players.size > 0) return;
+
+  if (immediate) {
+    rooms.delete(code);
+    return;
+  }
+
+  room.cleanupTimer = setTimeout(() => {
+    const current = rooms.get(code);
+    if (current && current.players.size === 0) {
+      rooms.delete(code);
+    }
+  }, EMPTY_ROOM_GRACE_MS);
+}
+
+function leaveCurrentRoom(socket, immediate = false) {
   const code = socket.roomCode;
   if (!code) return;
 
@@ -45,7 +72,7 @@ function leaveCurrentRoom(socket) {
   room.players.delete(socket.id);
 
   if (room.players.size === 0) {
-    rooms.delete(code); // Sab players chale jaayein to room auto-delete
+    scheduleRoomCleanup(code, room, immediate);
   } else {
     io.to(code).emit('playerLeft', {
       id: socket.id,
@@ -55,13 +82,17 @@ function leaveCurrentRoom(socket) {
 }
 
 app.get('/', (req, res) => {
-  res.send(`Dwivedi World Server LIVE | Active Rooms: ${rooms.size}`);
+  res.send(`Dwivedi World Server LIVE v2 | Active Rooms: ${rooms.size}`);
+});
+
+app.get('/health', (req, res) => {
+  res.json({ ok: true, version: 2, rooms: rooms.size });
 });
 
 io.on('connection', (socket) => {
   // 1. Naya Room Code create karna
   socket.on('createRoom', (payload, cb) => {
-    leaveCurrentRoom(socket);
+    leaveCurrentRoom(socket, false);
 
     const code = generateRoomCode();
     const name = String(payload?.name || 'Player').trim().slice(0, 18) || 'Player';
@@ -72,9 +103,10 @@ io.on('connection', (socket) => {
       y: 0,
       z: 246,
       rotY: 0,
+      yaw: 0,
       mode: 'onfoot',
-      vehicleName: '',
-      vehicleType: '',
+      vType: 'none',
+      vName: '',
       weapon: 'fist',
       hp: 200
     };
@@ -82,6 +114,7 @@ io.on('connection', (socket) => {
     const room = {
       code,
       hostId: socket.id,
+      cleanupTimer: null,
       players: new Map([[socket.id, playerData]])
     };
 
@@ -94,9 +127,9 @@ io.on('connection', (socket) => {
     }
   });
 
-  // 2. Code daal kar kisi dusre ke world me join karna
+  // 2. Code daal kar kisi ke world me join karna
   socket.on('joinRoom', (payload, cb) => {
-    const code = String(payload?.code || '').trim().toUpperCase();
+    const code = normalizeCode(payload?.code);
     const room = rooms.get(code);
 
     if (!room) {
@@ -106,31 +139,49 @@ io.on('connection', (socket) => {
       return;
     }
 
-    leaveCurrentRoom(socket);
+    // Agar room delete hone wala tha to timer cancel karo
+    if (room.cleanupTimer) {
+      clearTimeout(room.cleanupTimer);
+      room.cleanupTimer = null;
+    }
+
+    const alreadyInThisRoom = socket.roomCode === code;
+
+    // Sirf tab purana room chhodo jab wo kisi ALAG room me ho (apna hi room delete mat karo!)
+    if (socket.roomCode && !alreadyInThisRoom) {
+      leaveCurrentRoom(socket, false);
+    }
 
     const name = String(payload?.name || 'Player').trim().slice(0, 18) || 'Player';
-    const playerData = {
-      id: socket.id,
-      name,
-      x: -281,
-      y: 0,
-      z: 246,
-      rotY: 0,
-      mode: 'onfoot',
-      vehicleName: '',
-      vehicleType: '',
-      weapon: 'fist',
-      hp: 200
-    };
+    const existing = room.players.get(socket.id);
+    const playerData = existing
+      ? Object.assign(existing, { name })
+      : {
+          id: socket.id,
+          name,
+          x: -281,
+          y: 0,
+          z: 246,
+          rotY: 0,
+          yaw: 0,
+          mode: 'onfoot',
+          vType: 'none',
+          vName: '',
+          weapon: 'fist',
+          hp: 200
+        };
 
+    rooms.set(code, room);
     room.players.set(socket.id, playerData);
     socket.join(code);
     socket.roomCode = code;
 
-    socket.to(code).emit('playerJoined', {
-      player: playerData,
-      count: room.players.size
-    });
+    if (!alreadyInThisRoom) {
+      socket.to(code).emit('playerJoined', {
+        player: playerData,
+        count: room.players.size
+      });
+    }
 
     if (typeof cb === 'function') {
       cb({
@@ -178,11 +229,11 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('leaveRoom', () => leaveCurrentRoom(socket));
-  socket.on('disconnect', () => leaveCurrentRoom(socket));
+  socket.on('leaveRoom', () => leaveCurrentRoom(socket, true));
+  socket.on('disconnect', () => leaveCurrentRoom(socket, false));
 });
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`Dwivedi World Server running on port ${PORT}`);
+  console.log(`Dwivedi World Server v2 running on port ${PORT}`);
 });
